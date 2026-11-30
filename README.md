@@ -1,6 +1,6 @@
 # 伊蕾娜开机动画N12T
 Boot Animation
-伊蕾娜开机动画模块（HyperOS4 / Redmi Note12Turbo / 1080×2400）。
+伊蕾娜开机动画Magisk模块（HyperOS4 / Redmi Note12Turbo / 1080×2400）
 
 - 安装：管理器从本地安装，或 TWRP 直接刷，重启生效
 - 卸载：管理器里停用/卸载即可，原厂分区未被改动
