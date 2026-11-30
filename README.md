@@ -1,4 +1,4 @@
-# boot_anime
+# 伊蕾娜开机动画N12T
 Boot Animation
 伊蕾娜开机动画模块（HyperOS4 / Redmi Note12Turbo / 1080×2400）。
 
