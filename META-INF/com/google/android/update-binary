@@ -1,0 +1,176 @@
+#!/sbin/sh
+# bootanim_swap —— 自包含 recovery 安装器。
+# 从 KernelSU / Magisk 管理器安装时本文件不参与,只在 recovery 里刷 zip 时执行。
+umask 022
+
+OUTFD="${2:-}"
+ZIPFILE="${3:-}"
+ZIPFILE="${ZIPFILE:-$0}"
+export PATH="/sbin:/system/sbin:/system/bin:/system/xbin:/debug_ramdisk:$PATH"
+
+RLOG=/tmp/recovery.log
+log() { echo "bootanim_swap: $*" >>"$RLOG" 2>/dev/null; }
+
+ui_print() {
+    log "print: $1"
+    # TWRP 的 /sbin/sh 是 mksh,不接受两位数 fd 的 >&N 语法(会报 illegal file descriptor name),
+    # 所以走 Magisk 官方安装器同样的路子:写 /proc/self/fd/<OUTFD> 这个路径。
+    if [ -n "$OUTFD" ] && [ "$OUTFD" != "stdout" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+        printf 'ui_print %s\nui_print \n' "$1" >>"/proc/self/fd/$OUTFD" 2>/dev/null && return 0
+    fi
+    printf '%s\n' "$1"
+    return 0
+}
+
+abort() {
+    ui_print "$1"
+    log "ABORT: $1"
+    exit 1
+}
+
+set_perm() {
+    [ -e "$1" ] || return 0
+    chown "$2:$3" "$1" 2>/dev/null
+    chmod "$4" "$1" 2>/dev/null
+    chcon "${5:-u:object_r:system_file:s0}" "$1" 2>/dev/null
+    return 0
+}
+
+set_perm_recursive() {
+    [ -d "$1" ] || return 0
+    ctx="${6:-u:object_r:system_file:s0}"
+    set_perm "$1" "$2" "$3" "$4" "$ctx"
+    find "$1" -type d -exec chmod "$4" {} \; 2>/dev/null
+    find "$1" -type f -exec chmod "$5" {} \; 2>/dev/null
+    find "$1" -exec chown "$2:$3" {} \; 2>/dev/null
+    find "$1" -exec chcon "$ctx" {} \; 2>/dev/null
+    return 0
+}
+
+ui_print "*******************************"
+ui_print "  Boot Animation Swap"
+ui_print "*******************************"
+log "argv: \$0=$0 \$1=${1:-<none>} \$2=${2:-<none>} \$3=${3:-<none>}"
+log "PATH=$PATH"
+
+# 有 Magisk 就优先交给官方 install_module(它自己会处理 set_perm/secontext/MODPATH)
+if [ -f /data/adb/magisk/util_functions.sh ]; then
+    . /data/adb/magisk/util_functions.sh
+    if [ "${MAGISK_VER_CODE:-0}" -ge 20400 ] 2>/dev/null; then
+        ui_print "- 检测到 Magisk ${MAGISK_VER:-},使用官方 install_module"
+        log "delegating to official install_module"
+        install_module
+        exit $?
+    fi
+    ui_print "- Magisk 版本过旧,改走内建安装流程"
+else
+    log "no /data/adb/magisk/util_functions.sh (KernelSU/APatch 或无 root),使用内建流程"
+fi
+
+if [ "$(id -u)" != "0" ] && [ -z "${MODPATH:-}" ]; then
+    abort "! 需要 root 权限,请在 recovery 或管理器内安装"
+fi
+
+if [ -z "${MODPATH:-}" ] && ! grep -q " /data " /proc/mounts 2>/dev/null; then
+    ui_print "- 挂载 /data"
+    mount /data 2>/dev/null || mount -o rw /data 2>/dev/null || true
+    grep -q " /data " /proc/mounts 2>/dev/null || abort "! /data 挂载失败,请先在 recovery 里解密数据"
+fi
+
+if command -v unzip >/dev/null 2>&1; then
+    UNZIP="unzip"
+elif command -v busybox >/dev/null 2>&1; then
+    UNZIP="busybox unzip"
+else
+    abort "! 环境里没有 unzip 也没有 busybox,无法解包"
+fi
+log "UNZIP=$UNZIP  zip=$ZIPFILE"
+
+TMPDIR="${TMPDIR:-/tmp}/bootanim_swap.$$"
+rm -rf "$TMPDIR"
+mkdir -p "$TMPDIR" || abort "! 无法创建临时目录 $TMPDIR"
+
+$UNZIP -o "$ZIPFILE" -d "$TMPDIR" >/dev/null 2>&1 || abort "! 解包失败: $ZIPFILE"
+[ -f "$TMPDIR/module.prop" ] || abort "! zip 内缺少 module.prop"
+
+MODID=$(sed -n 's/^id=//p' "$TMPDIR/module.prop" 2>/dev/null | head -n 1 | tr -d '\r')
+[ -n "$MODID" ] || abort "! module.prop 缺少 id 字段"
+
+if [ -n "${MODPATH:-}" ]; then
+    ui_print "- 使用外部 MODPATH: $MODPATH"
+else
+    MODPATH="/data/adb/modules/$MODID"
+fi
+ui_print "- 模块: $MODID"
+ui_print "- 目标: $MODPATH"
+log "MODID=$MODID MODPATH=$MODPATH"
+
+mkdir -p "$(dirname "$MODPATH")" || abort "! 无法创建 $(dirname "$MODPATH")"
+[ -d "$MODPATH" ] && rm -rf "$MODPATH"
+mkdir -p "$MODPATH" || abort "! 无法创建 $MODPATH"
+
+for entry in "$TMPDIR"/*; do
+    base=$(basename "$entry")
+    [ "$base" = "META-INF" ] && continue
+    cp -a "$entry" "$MODPATH/" || abort "! 复制 $base 失败"
+done
+[ -f "$MODPATH/module.prop" ] || abort "! 复制后缺少 module.prop"
+
+set_perm_recursive "$MODPATH" 0 0 0755 0644
+for s in "$MODPATH"/*.sh; do
+    [ -f "$s" ] && set_perm "$s" 0 0 0755
+done
+
+API=$(getprop ro.build.version.sdk 2>/dev/null || echo 0)
+ABI=$(getprop ro.product.cpu.abi 2>/dev/null || echo arm64)
+case "$ABI" in
+    arm64*) ARCH=arm64; IS64BIT=true ;;
+    riscv64*) ARCH=riscv64; IS64BIT=true ;;
+    x86_64*) ARCH=x64; IS64BIT=true ;;
+    arm*) ARCH=arm; IS64BIT=false ;;
+    x86*) ARCH=x86; IS64BIT=false ;;
+    *) ARCH=arm64; IS64BIT=true ;;
+esac
+BOOTMODE="${BOOTMODE:-false}"
+MAGISK_VER=""
+MAGISK_VER_CODE=0
+REPLACE="${REPLACE:-}"
+REMOVE="${REMOVE:-}"
+
+if [ -f "$MODPATH/customize.sh" ]; then
+    ui_print "- 执行 customize.sh"
+    log "sourcing customize.sh"
+    . "$MODPATH/customize.sh"
+    rc=$?
+    [ "$rc" = "0" ] || abort "! customize.sh 执行失败(rc=$rc)"
+fi
+
+for p in $REPLACE; do
+    d="$MODPATH$p"
+    [ -d "$d" ] && touch "$d/.replace"
+done
+for p in $REMOVE; do
+    d="$MODPATH$p"
+    [ -e "$d" ] && continue
+    mkdir -p "$(dirname "$d")"
+    mknod "$d" c 0 0 2>/dev/null
+done
+
+# bootanim 以 user graphics 身份运行,载荷必须全局可读且带 system_file 标签,
+# 否则 SELinux 会拒绝 graphics 域读取 /data 上的文件,回退成 android 默认动画
+chmod -R a+rX "$MODPATH" 2>/dev/null
+find "$MODPATH" -name '*.sh' -exec chmod 0755 {} \; 2>/dev/null
+find "$MODPATH" -exec chcon u:object_r:system_file:s0 {} \; 2>/dev/null
+PAYLOAD="$MODPATH/system/product/media/bootanimation.zip"
+if [ -f "$PAYLOAD" ]; then
+    ui_print "- 载荷: $(ls -l "$PAYLOAD" 2>/dev/null | tr -s ' ' | cut -d' ' -f1,3,4,5)"
+    LBL=$(ls -Z "$PAYLOAD" 2>/dev/null | tr -s ' ' | cut -d' ' -f1)
+    [ -n "$LBL" ] && ui_print "- 标签: $LBL"
+    log "payload: $(ls -lZ "$PAYLOAD" 2>&1)"
+fi
+
+rm -rf "$TMPDIR"
+ui_print "- 安装完成,重启生效;在管理器里禁用本模块即可还原"
+ui_print "*******************************"
+log "done"
+exit 0
